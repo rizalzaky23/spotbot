@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: spotify-connect-discord-bot
     restart: unless-stopped
+    init: true
     # Use host network mode so Spotify Connect mDNS / Zeroconf discovery works on the local network.
     # Note: If running on cloud VPS without Zeroconf, provide SPOTIFY_USERNAME and SPOTIFY_PASSWORD in .env
     network_mode: host
@@ -15,5 +16,6 @@ services:
       - ./cache:/app/cache
     environment:
       - NODE_ENV=production
+      - FFMPEG_PATH=/usr/bin/ffmpeg
       - LIBRESPOT_PATH=/usr/bin/librespot
       - LIBRESPOT_CACHE_DIR=/app/cache

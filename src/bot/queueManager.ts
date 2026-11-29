@@ -5,8 +5,16 @@ import {
   MessagePayload,
   TextBasedChannel,
 } from 'discord.js';
+import { TrackEndMeta } from '../audio/audioBridge.js';
 import { StreamExtractor, TrackInfo } from '../audio/streamExtractor.js';
 import { SessionManager } from './sessionManager.js';
+
+export const MAX_CONSECUTIVE_FAILURES = 4;
+export const MIN_HEALTHY_PLAYBACK_MS = 3_000;
+
+export function getBackoffDelayMs(failures: number): number {
+  return Math.min(30_000, 2_000 * 2 ** Math.max(0, failures - 1));
+}
 
 export interface GuildQueue {
   guildId: string;
@@ -17,6 +25,8 @@ export interface GuildQueue {
   isAutoplay: boolean;
   isPlaying: boolean;
   isHandlingEnd: boolean;
+  consecutiveFailures: number;
+  retryTimer: NodeJS.Timeout | null;
   streamDestroy: (() => void) | null;
 }
 
@@ -35,6 +45,24 @@ export class QueueManager {
 
   public getQueue(guildId: string): GuildQueue | undefined {
     return this.queues.get(guildId);
+  }
+
+  private clearRetryTimer(queue: GuildQueue): void {
+    if (queue.retryTimer) {
+      clearTimeout(queue.retryTimer);
+      queue.retryTimer = null;
+    }
+  }
+
+  private destroyStream(queue: GuildQueue): void {
+    if (queue.streamDestroy) {
+      try {
+        queue.streamDestroy();
+      } catch {
+        // Ignore
+      }
+      queue.streamDestroy = null;
+    }
   }
 
   private async sendToChannel(
@@ -63,6 +91,8 @@ export class QueueManager {
         isAutoplay: true, // Harmonious Autoplay ON by default
         isPlaying: false,
         isHandlingEnd: false,
+        consecutiveFailures: 0,
+        retryTimer: null,
         streamDestroy: null,
       };
       this.queues.set(guildId, queue);
@@ -76,11 +106,20 @@ export class QueueManager {
     const session = SessionManager.getInstance().getSession(guildId);
     if (!session) return;
 
-    // Ensure we only have one active trackEnd listener
+    // Ensure we only have one active trackEnd and error listener
     session.audioBridge.removeAllListeners('trackEnd');
-    session.audioBridge.on('trackEnd', async () => {
+    session.audioBridge.removeAllListeners('error');
+
+    session.audioBridge.on('trackEnd', (meta?: TrackEndMeta) => {
       if (session.mode === 'queue') {
-        await this.handleTrackEnd(guildId);
+        const failedFast = !meta?.reachedPlaying || meta.playedMs < MIN_HEALTHY_PLAYBACK_MS;
+        void this.handleTrackEnd(guildId, failedFast);
+      }
+    });
+
+    session.audioBridge.on('error', () => {
+      if (session.mode === 'queue') {
+        void this.handleTrackEnd(guildId, true);
       }
     });
   }
@@ -97,6 +136,7 @@ export class QueueManager {
     this.setupBridgeListener(guildId);
 
     if (!queue.isPlaying || !queue.currentTrack) {
+      queue.consecutiveFailures = 0;
       await this.startPlayingTrack(guildId, track, false);
       return { position: 1, isPlayingNow: true };
     } else {
@@ -117,15 +157,9 @@ export class QueueManager {
     const queue = this.queues.get(guildId);
     if (!session || !queue) return false;
 
-    // Clean up previous stream
-    if (queue.streamDestroy) {
-      try {
-        queue.streamDestroy();
-      } catch {
-        // Ignore
-      }
-      queue.streamDestroy = null;
-    }
+    this.clearRetryTimer(queue);
+    this.destroyStream(queue);
+    SessionManager.getInstance().clearIdleTimer(guildId);
 
     queue.currentTrack = track;
     queue.isPlaying = true;
@@ -186,15 +220,15 @@ export class QueueManager {
       return true;
     } catch (err) {
       console.error(`[QueueManager] Error playing track "${track.title}":`, err);
-      await this.handleTrackEnd(guildId);
+      await this.handleTrackEnd(guildId, true);
       return false;
     }
   }
 
   /**
-   * Called when a track finishes playing naturally or is skipped.
+   * Called when a track finishes playing naturally, fails, or is skipped.
    */
-  public async handleTrackEnd(guildId: string): Promise<void> {
+  public async handleTrackEnd(guildId: string, failedFast = false): Promise<void> {
     const queue = this.queues.get(guildId);
     const session = SessionManager.getInstance().getSession(guildId);
     if (!queue || !session || session.mode !== 'queue') return;
@@ -203,85 +237,147 @@ export class QueueManager {
     queue.isHandlingEnd = true;
 
     try {
-      if (queue.streamDestroy) {
-        try {
-          queue.streamDestroy();
-        } catch {
-          // Ignore
-        }
-        queue.streamDestroy = null;
-      }
+      this.clearRetryTimer(queue);
+      this.destroyStream(queue);
 
-      // 1. Check if there are user-queued tracks
-      if (queue.tracks.length > 0) {
-        const nextTrack = queue.tracks.shift()!;
-        await this.startPlayingTrack(guildId, nextTrack, false);
-        return;
-      }
-
-      // 2. Queue is empty: Trigger Harmonious Autoplay
-      if (queue.isAutoplay && queue.currentTrack?.videoId) {
-        const lastTrack = queue.currentTrack;
-        console.log(
-          `[QueueManager] Queue empty in guild ${guildId}. Fetching harmonious next track based on "${lastTrack.title}" (${lastTrack.videoId})...`
-        );
-
-        const loadingMsg = await this.sendToChannel(queue.textChannel, {
-          embeds: [
-            new EmbedBuilder()
-              .setColor(0x3498db)
-              .setDescription(
-                `🔍 **Mencari lagu berikutnya yang selaras dengan "${lastTrack.title}"...**`
-              ),
-          ],
-        });
-
-        const nextHarmoniousTrack = await StreamExtractor.getHarmoniousNextTrack(
-          lastTrack.videoId,
-          queue.playedHistory
-        );
-
-        if (loadingMsg) {
-          loadingMsg.delete().catch(() => null);
-        }
-
-        if (nextHarmoniousTrack) {
-          console.log(
-            `[QueueManager] Autoplay found harmonious track: "${nextHarmoniousTrack.title}"`
+      if (failedFast) {
+        queue.consecutiveFailures += 1;
+        if (queue.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          console.warn(
+            `[QueueManager] Circuit breaker tripped after ${queue.consecutiveFailures} consecutive failures in guild ${guildId}.`
           );
-          await this.startPlayingTrack(guildId, nextHarmoniousTrack, true);
+          queue.isPlaying = false;
+          queue.currentTrack = null;
+
+          await this.sendToChannel(queue.textChannel, {
+            embeds: [
+              new EmbedBuilder()
+                .setColor(0xe74c3c)
+                .setTitle('⚠️ Pemutaran Dihentikan Sementara')
+                .setDescription(
+                  `Terjadi kegagalan beruntun (${queue.consecutiveFailures}x) saat memutar audio. ` +
+                    'Autoplay dihentikan untuk menjaga stabilitas CPU server. Gunakan `/play` untuk mencoba lagi.'
+                ),
+            ],
+          });
+
+          SessionManager.getInstance().startIdleTimer(guildId, 'repeated playback failures');
           return;
         }
 
-        // Fallback: search YouTube for artist's other hits
-        try {
-          const fallbackQuery = `${lastTrack.author} top hits`;
-          const fallbackTrack = await StreamExtractor.resolveTrack(fallbackQuery);
-          if (fallbackTrack && !queue.playedHistory.has(fallbackTrack.videoId)) {
-            fallbackTrack.isAutoplay = true;
-            await this.startPlayingTrack(guildId, fallbackTrack, true);
-            return;
-          }
-        } catch {
-          // Ignore
-        }
-      }
-
-      // 3. No more tracks and no autoplay match
-      queue.isPlaying = false;
-      queue.currentTrack = null;
-
-      const finishedEmbed = new EmbedBuilder()
-        .setColor(0x808080)
-        .setTitle('🏁 Antrean Musik Selesai')
-        .setDescription(
-          'Tidak ada lagu lagi yang diputar. Gunakan `/play <judul/link>` untuk memutar lagu baru!'
+        const delayMs = getBackoffDelayMs(queue.consecutiveFailures);
+        console.warn(
+          `[QueueManager] Playback ended quickly/failed (${queue.consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}). ` +
+            `Waiting ${delayMs}ms before advancing queue in guild ${guildId}.`
         );
 
-      await this.sendToChannel(queue.textChannel, { embeds: [finishedEmbed] });
+        queue.retryTimer = setTimeout(() => {
+          queue.retryTimer = null;
+          void this.advanceQueueWithGuard(guildId);
+        }, delayMs);
+        queue.retryTimer.unref?.();
+        return;
+      }
+
+      queue.consecutiveFailures = 0;
+      await this.advanceQueue(guildId);
     } finally {
       queue.isHandlingEnd = false;
     }
+  }
+
+  private async advanceQueueWithGuard(guildId: string): Promise<void> {
+    const queue = this.queues.get(guildId);
+    if (!queue || queue.isHandlingEnd) return;
+
+    queue.isHandlingEnd = true;
+    try {
+      await this.advanceQueue(guildId);
+    } finally {
+      queue.isHandlingEnd = false;
+    }
+  }
+
+  private async advanceQueue(guildId: string): Promise<void> {
+    const queue = this.queues.get(guildId);
+    const session = SessionManager.getInstance().getSession(guildId);
+    if (!queue || !session || session.mode !== 'queue') return;
+
+    // 1. Check if there are user-queued tracks
+    if (queue.tracks.length > 0) {
+      const nextTrack = queue.tracks.shift()!;
+      await this.startPlayingTrack(guildId, nextTrack, false);
+      return;
+    }
+
+    // 2. Queue is empty: Trigger Harmonious Autoplay
+    if (queue.isAutoplay && queue.currentTrack?.videoId) {
+      const lastTrack = queue.currentTrack;
+      console.log(
+        `[QueueManager] Queue empty in guild ${guildId}. Fetching harmonious next track based on "${lastTrack.title}" (${lastTrack.videoId})...`
+      );
+
+      const loadingMsg = await this.sendToChannel(queue.textChannel, {
+        embeds: [
+          new EmbedBuilder()
+            .setColor(0x3498db)
+            .setDescription(
+              `🔍 **Mencari lagu berikutnya yang selaras dengan "${lastTrack.title}"...**`
+            ),
+        ],
+      });
+
+      const nextHarmoniousTrack = await StreamExtractor.getHarmoniousNextTrack(
+        lastTrack.videoId,
+        queue.playedHistory
+      );
+
+      if (loadingMsg) {
+        loadingMsg.delete().catch(() => null);
+      }
+
+      // Re-check session/queue after async lookup in case user ran /stop or /disconnect
+      const currentSession = SessionManager.getInstance().getSession(guildId);
+      const currentQueue = this.queues.get(guildId);
+      if (!currentSession || !currentQueue || currentSession.mode !== 'queue') {
+        return;
+      }
+
+      if (nextHarmoniousTrack) {
+        console.log(
+          `[QueueManager] Autoplay found harmonious track: "${nextHarmoniousTrack.title}"`
+        );
+        await this.startPlayingTrack(guildId, nextHarmoniousTrack, true);
+        return;
+      }
+
+      // Fallback: search YouTube for artist's other hits
+      try {
+        const fallbackQuery = `${lastTrack.author} top hits`;
+        const fallbackTrack = await StreamExtractor.resolveTrack(fallbackQuery);
+        if (fallbackTrack && !currentQueue.playedHistory.has(fallbackTrack.videoId)) {
+          fallbackTrack.isAutoplay = true;
+          await this.startPlayingTrack(guildId, fallbackTrack, true);
+          return;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    // 3. No more tracks and no autoplay match
+    queue.isPlaying = false;
+    queue.currentTrack = null;
+
+    const finishedEmbed = new EmbedBuilder()
+      .setColor(0x808080)
+      .setTitle('🏁 Antrean Musik Selesai')
+      .setDescription(
+        'Tidak ada lagu lagi yang diputar. Gunakan `/play <judul/link>` untuk memutar lagu baru!'
+      );
+
+    await this.sendToChannel(queue.textChannel, { embeds: [finishedEmbed] });
+    SessionManager.getInstance().startIdleTimer(guildId, 'queue finished');
   }
 
   /**
@@ -295,13 +391,10 @@ export class QueueManager {
     const skipped = queue.currentTrack;
     console.log(`[QueueManager] Skipping track: "${skipped.title}"`);
 
-    session.audioBridge.stopPlayback();
-    // In case trackEnd does not fire because player was already stopped:
-    setTimeout(async () => {
-      if (queue.isPlaying && queue.currentTrack?.videoId === skipped.videoId) {
-        await this.handleTrackEnd(guildId);
-      }
-    }, 200);
+    this.clearRetryTimer(queue);
+    queue.consecutiveFailures = 0;
+    session.audioBridge.stopPlayback(false);
+    void this.handleTrackEnd(guildId, false);
 
     return skipped;
   }
@@ -309,13 +402,21 @@ export class QueueManager {
   public pause(guildId: string): boolean {
     const session = SessionManager.getInstance().getSession(guildId);
     if (!session) return false;
-    return session.audioBridge.pause();
+    const paused = session.audioBridge.pause();
+    if (paused) {
+      SessionManager.getInstance().startIdleTimer(guildId, 'playback paused');
+    }
+    return paused;
   }
 
   public resume(guildId: string): boolean {
     const session = SessionManager.getInstance().getSession(guildId);
     if (!session) return false;
-    return session.audioBridge.resume();
+    const resumed = session.audioBridge.resume();
+    if (resumed) {
+      SessionManager.getInstance().clearIdleTimer(guildId);
+    }
+    return resumed;
   }
 
   public stop(guildId: string): boolean {
@@ -324,21 +425,17 @@ export class QueueManager {
     if (!queue && !session) return false;
 
     if (queue) {
-      if (queue.streamDestroy) {
-        try {
-          queue.streamDestroy();
-        } catch {
-          // Ignore
-        }
-        queue.streamDestroy = null;
-      }
+      this.clearRetryTimer(queue);
+      this.destroyStream(queue);
       queue.tracks = [];
       queue.currentTrack = null;
       queue.isPlaying = false;
+      queue.consecutiveFailures = 0;
     }
 
     if (session) {
-      session.audioBridge.stopPlayback();
+      session.audioBridge.stopPlayback(false);
+      SessionManager.getInstance().startIdleTimer(guildId, 'playback stopped');
     }
 
     return true;
@@ -354,17 +451,12 @@ export class QueueManager {
   public destroyQueue(guildId: string): void {
     const queue = this.queues.get(guildId);
     if (queue) {
-      if (queue.streamDestroy) {
-        try {
-          queue.streamDestroy();
-        } catch {
-          // Ignore
-        }
-        queue.streamDestroy = null;
-      }
+      this.clearRetryTimer(queue);
+      this.destroyStream(queue);
       queue.tracks = [];
       queue.currentTrack = null;
       queue.isPlaying = false;
+      queue.consecutiveFailures = 0;
       this.queues.delete(guildId);
     }
   }

@@ -13,25 +13,43 @@ import { Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { FFmpegResampler } from './ffmpegResampler.js';
 
+export interface TrackEndMeta {
+  playedMs: number;
+  reachedPlaying: boolean;
+}
+
 export class AudioBridge extends EventEmitter {
   private player: AudioPlayer;
   private currentResource: AudioResource | null = null;
   private resampleCleanup: (() => void) | null = null;
   private subscription: PlayerSubscription | null = null;
   private volume: number = 1.0; // 0.0 to 1.0 (corresponds to 0% to 100%)
+  private reachedPlaying: boolean = false;
+  private playbackStartedAt: number = 0;
+  private suppressNextTrackEnd: boolean = false;
 
   constructor(private readonly connection: VoiceConnection) {
     super();
 
     this.player = createAudioPlayer({
       behaviors: {
-        noSubscriber: NoSubscriberBehavior.Play,
+        noSubscriber: NoSubscriberBehavior.Pause,
         maxMissedFrames: 250, // Tolerate jitter buffer
       },
     });
 
     this.subscription = this.connection.subscribe(this.player) ?? null;
     this.setupPlayerListeners();
+  }
+
+  private runResampleCleanup(): void {
+    if (!this.resampleCleanup) return;
+    try {
+      this.resampleCleanup();
+    } catch {
+      // Ignore
+    }
+    this.resampleCleanup = null;
   }
 
   private setupPlayerListeners(): void {
@@ -41,6 +59,10 @@ export class AudioBridge extends EventEmitter {
       );
       this.emit('stateChange', { oldState: oldState.status, newState: newState.status });
 
+      if (newState.status === AudioPlayerStatus.Playing) {
+        this.reachedPlaying = true;
+      }
+
       // Emit trackEnd when transitioning to Idle from an active state
       if (
         (oldState.status === AudioPlayerStatus.Playing ||
@@ -48,12 +70,25 @@ export class AudioBridge extends EventEmitter {
           oldState.status === AudioPlayerStatus.Paused) &&
         newState.status === AudioPlayerStatus.Idle
       ) {
-        this.emit('trackEnd');
+        this.runResampleCleanup();
+        this.currentResource = null;
+
+        if (this.suppressNextTrackEnd) {
+          this.suppressNextTrackEnd = false;
+          return;
+        }
+
+        const meta: TrackEndMeta = {
+          playedMs: this.playbackStartedAt ? Date.now() - this.playbackStartedAt : 0,
+          reachedPlaying: this.reachedPlaying,
+        };
+        this.emit('trackEnd', meta);
       }
     });
 
     this.player.on('error', (error) => {
       console.error('[AudioBridge] AudioPlayer encountered error:', error);
+      this.runResampleCleanup();
       this.emit('error', error);
     });
   }
@@ -63,20 +98,19 @@ export class AudioBridge extends EventEmitter {
    * and starts playback on Discord voice channel.
    */
   public playPcmStream(rawPcmStream: Readable): void {
-    this.stopPlayback();
+    this.stopPlayback(false);
+
+    this.reachedPlaying = false;
+    this.playbackStartedAt = Date.now();
+    this.suppressNextTrackEnd = false;
 
     const { outputStream, destroy } = FFmpegResampler.createResampleStream(rawPcmStream);
     this.resampleCleanup = destroy;
 
     this.currentResource = createAudioResource(outputStream, {
       inputType: StreamType.Raw,
-      inlineVolume: true,
+      inlineVolume: false,
     });
-
-    // Apply current volume
-    if (this.currentResource.volume) {
-      this.currentResource.volume.setVolume(this.volume);
-    }
 
     this.player.play(this.currentResource);
     console.log('[AudioBridge] Piped audio stream into Discord AudioPlayer.');
@@ -86,32 +120,22 @@ export class AudioBridge extends EventEmitter {
    * Resamples and plays an arbitrary stream (e.g. from yt-dlp) into Discord AudioPlayer.
    */
   public playArbitraryStream(inputStream: Readable, onCleanup?: () => void): void {
-    this.stopPlayback();
+    this.stopPlayback(false);
 
-    const { outputStream, destroy } = FFmpegResampler.createArbitraryResampleStream(inputStream);
-    this.resampleCleanup = () => {
-      try {
-        destroy();
-      } catch {
-        // Ignore
-      }
-      if (onCleanup) {
-        try {
-          onCleanup();
-        } catch {
-          // Ignore
-        }
-      }
-    };
+    this.reachedPlaying = false;
+    this.playbackStartedAt = Date.now();
+    this.suppressNextTrackEnd = false;
+
+    const { outputStream, destroy } = FFmpegResampler.createArbitraryResampleStream(
+      inputStream,
+      onCleanup
+    );
+    this.resampleCleanup = destroy;
 
     this.currentResource = createAudioResource(outputStream, {
       inputType: StreamType.Raw,
-      inlineVolume: true,
+      inlineVolume: false,
     });
-
-    if (this.currentResource.volume) {
-      this.currentResource.volume.setVolume(this.volume);
-    }
 
     this.player.play(this.currentResource);
     console.log('[AudioBridge] Piped arbitrary audio stream into Discord AudioPlayer.');
@@ -136,15 +160,11 @@ export class AudioBridge extends EventEmitter {
   }
 
   /**
-   * Sets player volume (0 to 100).
+   * Tracks volume percent (0 to 100) for status reporting; Librespot handles Spotify volume natively.
    */
   public setVolume(percent: number): void {
     const clamped = Math.max(0, Math.min(100, percent));
     this.volume = clamped / 100;
-    if (this.currentResource?.volume) {
-      this.currentResource.volume.setVolume(this.volume);
-      console.log(`[AudioBridge] Adjusted playback volume to ${clamped}%`);
-    }
   }
 
   public getVolume(): number {
@@ -158,17 +178,11 @@ export class AudioBridge extends EventEmitter {
   /**
    * Stops the active audio resource and cleans up resampler.
    */
-  public stopPlayback(): void {
-    if (this.resampleCleanup) {
-      try {
-        this.resampleCleanup();
-      } catch {
-        // Ignore
-      }
-      this.resampleCleanup = null;
-    }
+  public stopPlayback(emitTrackEnd = false): void {
+    this.runResampleCleanup();
 
     if (this.player.state.status !== AudioPlayerStatus.Idle) {
+      this.suppressNextTrackEnd = !emitTrackEnd;
       this.player.stop(true);
     }
 
@@ -179,12 +193,13 @@ export class AudioBridge extends EventEmitter {
    * Completely destroys the audio bridge and unsubscribes from voice connection.
    */
   public destroy(): void {
-    this.stopPlayback();
+    this.stopPlayback(false);
     if (this.subscription) {
       this.subscription.unsubscribe();
       this.subscription = null;
     }
     this.player.stop(true);
+    this.player.removeAllListeners();
     this.removeAllListeners();
     console.log('[AudioBridge] AudioBridge destroyed.');
   }

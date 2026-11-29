@@ -1,5 +1,5 @@
 import { spawn, ChildProcess } from 'node:child_process';
-import { Duplex, PassThrough, Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import ffmpegStatic from 'ffmpeg-static';
 import { AUDIO_CONSTANTS } from '../config/env.js';
 
@@ -30,20 +30,12 @@ export class FFmpegResampler {
     return this.resolvedFfmpegPath;
   }
 
-  /**
-   * Creates an FFmpeg resampling pipeline stream:
-   * 44.1kHz 16-bit Stereo PCM (from Librespot) -> 48kHz 16-bit Stereo PCM (for Discord).
-   * Tuned for minimum latency and zero buffering delay.
-   */
-  public static createResampleStream(inputStream: Readable): {
-    outputStream: Readable;
-    childProcess: ChildProcess;
-    destroy: () => void;
-  } {
-    const ffmpegPath = this.getFfmpegBinary();
-    const args = [
+  public static getResampleArgs(): string[] {
+    return [
       '-loglevel',
       'warning',
+      '-threads',
+      '1',
       '-probesize',
       '32',
       '-analyzeduration',
@@ -68,54 +60,107 @@ export class FFmpegResampler {
       String(AUDIO_CONSTANTS.DISCORD_CHANNELS),
       'pipe:1',
     ];
+  }
 
+  public static getArbitraryArgs(): string[] {
+    return [
+      '-loglevel',
+      'warning',
+      '-threads',
+      '1',
+      '-i',
+      'pipe:0',
+      '-vn',
+      '-sn',
+      '-dn',
+      '-f',
+      's16le',
+      '-ar',
+      String(AUDIO_CONSTANTS.DISCORD_SAMPLE_RATE),
+      '-ac',
+      String(AUDIO_CONSTANTS.DISCORD_CHANNELS),
+      'pipe:1',
+    ];
+  }
+
+  private static spawnPipeline(
+    inputStream: Readable,
+    args: string[],
+    highWaterMark: number,
+    tag: string,
+    onCleanup?: () => void
+  ): {
+    outputStream: Readable;
+    childProcess: ChildProcess;
+    destroy: () => void;
+  } {
+    const ffmpegPath = this.getFfmpegBinary();
     const child = spawn(ffmpegPath, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    // Handle FFmpeg stderr for diagnostics
     child.stderr?.on('data', (data: Buffer) => {
       const msg = data.toString('utf-8').trim();
       if (msg) {
-        console.debug(`[FFmpeg] ${msg}`);
+        console.debug(`[${tag}] ${msg}`);
       }
     });
 
-    const outputPassThrough = new PassThrough({
-      highWaterMark: 1024 * 32, // ~32KB buffer (enough for ~170ms of 48kHz audio)
-    });
+    const outputPassThrough = new PassThrough({ highWaterMark });
 
-    // Pipe input into FFmpeg's stdin
+    // Ignore benign EPIPE / premature-close errors during teardown
+    child.stdin?.on('error', () => {});
+    child.stdout?.on('error', () => {});
+    outputPassThrough.on('error', () => {});
+
     if (child.stdin) {
       inputStream.pipe(child.stdin);
     }
-
-    // Pipe FFmpeg's stdout into our output PassThrough
     if (child.stdout) {
       child.stdout.pipe(outputPassThrough);
     }
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+
+      if (child.stdin) {
+        inputStream.unpipe(child.stdin);
+      }
+      child.stdout?.unpipe(outputPassThrough);
+
       try {
-        if (!child.killed) {
+        if (!child.killed && child.exitCode === null) {
           child.kill('SIGKILL');
         }
       } catch {
         // Ignore
       }
+
       if (!outputPassThrough.destroyed) {
         outputPassThrough.destroy();
       }
+
+      if (onCleanup) {
+        try {
+          onCleanup();
+        } catch {
+          // Ignore
+        }
+      }
     };
 
+    outputPassThrough.on('close', cleanup);
+
     child.on('error', (err) => {
-      console.error('[FFmpegResampler] FFmpeg process error:', err);
+      console.error(`[${tag}] FFmpeg process error:`, err);
       cleanup();
     });
 
     child.on('close', (code) => {
       if (code !== 0 && code !== null) {
-        console.warn(`[FFmpegResampler] FFmpeg exited with code ${code}`);
+        console.warn(`[${tag}] FFmpeg exited with code ${code}`);
       }
       cleanup();
     });
@@ -128,74 +173,36 @@ export class FFmpegResampler {
   }
 
   /**
-   * Resamples an arbitrary audio stream (from yt-dlp, webm, opus, mp3, etc.)
-   * into Discord standard 48kHz 16-bit Stereo PCM.
+   * Creates an FFmpeg resampling pipeline stream:
+   * 44.1kHz 16-bit Stereo PCM (from Librespot) -> 48kHz 16-bit Stereo PCM (for Discord).
+   * Tuned for minimum latency and zero buffering delay.
    */
-  public static createArbitraryResampleStream(inputStream: Readable): {
+  public static createResampleStream(inputStream: Readable): {
     outputStream: Readable;
     childProcess: ChildProcess;
     destroy: () => void;
   } {
-    const ffmpegPath = this.getFfmpegBinary();
-    const args = [
-      '-loglevel',
-      'warning',
-      '-i',
-      'pipe:0',
-      '-f',
-      's16le',
-      '-ar',
-      String(AUDIO_CONSTANTS.DISCORD_SAMPLE_RATE),
-      '-ac',
-      String(AUDIO_CONSTANTS.DISCORD_CHANNELS),
-      'pipe:1',
-    ];
+    return this.spawnPipeline(inputStream, this.getResampleArgs(), 1024 * 32, 'FFmpegResampler');
+  }
 
-    const child = spawn(ffmpegPath, args, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    child.stderr?.on('data', (data: Buffer) => {
-      const msg = data.toString('utf-8').trim();
-      if (msg) console.debug(`[FFmpeg:arbitrary] ${msg}`);
-    });
-
-    const outputPassThrough = new PassThrough({
-      highWaterMark: 1024 * 64,
-    });
-
-    if (child.stdin) {
-      inputStream.pipe(child.stdin);
-    }
-    if (child.stdout) {
-      child.stdout.pipe(outputPassThrough);
-    }
-
-    const cleanup = () => {
-      try {
-        if (!child.killed) child.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      if (!outputPassThrough.destroyed) outputPassThrough.destroy();
-    };
-
-    child.on('error', (err) => {
-      console.error('[FFmpegResampler:arbitrary] FFmpeg error:', err);
-      cleanup();
-    });
-
-    child.on('close', (code) => {
-      if (code !== 0 && code !== null) {
-        console.warn(`[FFmpegResampler:arbitrary] FFmpeg exited with code ${code}`);
-      }
-      cleanup();
-    });
-
-    return {
-      outputStream: outputPassThrough,
-      childProcess: child,
-      destroy: cleanup,
-    };
+  /**
+   * Resamples an arbitrary audio stream (from yt-dlp, webm, opus, mp3, etc.)
+   * into Discord standard 48kHz 16-bit Stereo PCM.
+   */
+  public static createArbitraryResampleStream(
+    inputStream: Readable,
+    onCleanup?: () => void
+  ): {
+    outputStream: Readable;
+    childProcess: ChildProcess;
+    destroy: () => void;
+  } {
+    return this.spawnPipeline(
+      inputStream,
+      this.getArbitraryArgs(),
+      1024 * 64,
+      'FFmpegResampler:arbitrary',
+      onCleanup
+    );
   }
 }

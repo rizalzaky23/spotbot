@@ -12,11 +12,18 @@ export async function onVoiceStateUpdate(
   const session = sessionManager.getSession(guildId);
   if (!session) return;
 
-  // 1. If the bot itself was disconnected/kicked from the voice channel
-  if (oldState.id === botId && !newState.channelId) {
-    console.log(`[VoiceState] Bot was disconnected from channel in guild ${guildId}`);
-    await sessionManager.destroySession(guildId);
-    return;
+  // 1. If the bot itself was disconnected/kicked or moved to another voice channel
+  if (oldState.id === botId) {
+    if (!newState.channelId) {
+      console.log(`[VoiceState] Bot was disconnected from channel in guild ${guildId}`);
+      await sessionManager.destroySession(guildId);
+      return;
+    }
+
+    if (newState.channelId !== session.channelId) {
+      session.channelId = newState.channelId;
+      session.channelName = newState.channel?.name ?? session.channelName;
+    }
   }
 
   // 2. Check if the bot's current channel is now empty (only bots or nobody left)

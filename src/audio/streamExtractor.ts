@@ -25,7 +25,7 @@ export class StreamExtractor {
     if (trimmed.includes('spotify.com/track/')) {
       try {
         const oembedUrl = `https://open.spotify.com/oembed?url=${encodeURIComponent(trimmed)}`;
-        const response = await fetch(oembedUrl);
+        const response = await fetch(oembedUrl, { signal: AbortSignal.timeout(10_000) });
         if (response.ok) {
           const data = (await response.json()) as { title?: string; thumbnail_url?: string };
           if (data.title) {
@@ -107,7 +107,7 @@ export class StreamExtractor {
   } {
     const args = [
       '-f',
-      'ba/b', // Best audio or best
+      'bestaudio[ext=webm]/bestaudio/best',
       '--no-playlist',
       '--quiet',
       '--no-warnings',
@@ -122,6 +122,9 @@ export class StreamExtractor {
 
     const passThrough = new PassThrough({ highWaterMark: 1024 * 64 });
 
+    child.stdout?.on('error', () => {});
+    passThrough.on('error', () => {});
+
     if (child.stdout) {
       child.stdout.pipe(passThrough);
     }
@@ -131,9 +134,15 @@ export class StreamExtractor {
       if (msg) console.debug(`[yt-dlp:stderr] ${msg}`);
     });
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+
+      child.stdout?.unpipe(passThrough);
+
       try {
-        if (!child.killed) {
+        if (!child.killed && child.exitCode === null) {
           child.kill('SIGKILL');
         }
       } catch {
@@ -143,6 +152,14 @@ export class StreamExtractor {
         passThrough.destroy();
       }
     };
+
+    passThrough.on('close', cleanup);
+
+    child.on('close', (code) => {
+      if (code !== 0 && code !== null) {
+        cleanup();
+      }
+    });
 
     child.on('error', (err) => {
       console.error('[StreamExtractor] yt-dlp process error:', err);
@@ -175,18 +192,50 @@ export class StreamExtractor {
       ];
 
       const child = spawn('yt-dlp', args, {
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'ignore'],
       });
 
+      const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
       let stdoutData = '';
+      let settled = false;
+
+      const finish = (result: TrackInfo | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutTimer);
+        resolve(result);
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        console.warn('[StreamExtractor] yt-dlp RD mix lookup timed out after 15s.');
+        try {
+          if (!child.killed && child.exitCode === null) child.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+        finish(null);
+      }, 15_000);
+      timeoutTimer.unref?.();
+
       child.stdout?.on('data', (chunk: Buffer) => {
+        if (settled) return;
         stdoutData += chunk.toString('utf-8');
+        if (stdoutData.length > MAX_STDOUT_BYTES) {
+          console.warn('[StreamExtractor] yt-dlp RD mix output exceeded 2MB cap.');
+          try {
+            if (!child.killed && child.exitCode === null) child.kill('SIGKILL');
+          } catch {
+            // Ignore
+          }
+          finish(null);
+        }
       });
 
       child.on('close', async (code) => {
+        if (settled) return;
         if (code !== 0 || !stdoutData.trim()) {
           console.warn('[StreamExtractor] Failed to fetch RD mix. Falling back to related search.');
-          return resolve(null);
+          return finish(null);
         }
 
         try {
@@ -204,13 +253,15 @@ export class StreamExtractor {
             const videoUrl = entry.url || `https://www.youtube.com/watch?v=${entry.id}`;
             const videoInfo = await yts({ videoId: entry.id }).catch(() => null);
 
-            return resolve({
+            return finish({
               title: videoInfo?.title || entry.title || 'Unknown Title',
               url: videoUrl,
               videoId: entry.id,
               thumbnail:
                 videoInfo?.thumbnail || `https://i.ytimg.com/vi/${entry.id}/hqdefault.jpg`,
-              duration: videoInfo?.timestamp || (entry.duration ? `${Math.floor(entry.duration / 60)}:${entry.duration % 60}` : 'Unknown'),
+              duration:
+                videoInfo?.timestamp ||
+                (entry.duration ? `${Math.floor(entry.duration / 60)}:${entry.duration % 60}` : 'Unknown'),
               durationSec: videoInfo?.seconds || entry.duration || 0,
               author: videoInfo?.author.name || 'Various Artists',
               isAutoplay: true,
@@ -220,12 +271,12 @@ export class StreamExtractor {
           console.error('[StreamExtractor] Error parsing RD mix data:', err);
         }
 
-        resolve(null);
+        finish(null);
       });
 
       child.on('error', (err) => {
         console.error('[StreamExtractor] Error running yt-dlp mix:', err);
-        resolve(null);
+        finish(null);
       });
     });
   }

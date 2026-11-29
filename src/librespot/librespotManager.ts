@@ -34,6 +34,7 @@ export class LibrespotManager extends EventEmitter {
   private readonly options: LibrespotOptions;
   private pid: number | null = null;
   private startedAt: Date | null = null;
+  private stderrBuffer: string = '';
 
   constructor(options: LibrespotOptions) {
     super();
@@ -190,7 +191,15 @@ export class LibrespotManager extends EventEmitter {
    * Parse stderr messages from Librespot to track playback events.
    */
   private handleStderr(text: string): void {
-    const lines = text.split('\n');
+    this.stderrBuffer += text;
+    if (this.stderrBuffer.length > 16 * 1024) {
+      this.stderrBuffer = this.stderrBuffer.slice(-8 * 1024);
+    }
+
+    const lines = this.stderrBuffer.split('\n');
+    // Keep trailing incomplete line for next chunk
+    this.stderrBuffer = lines.pop() ?? '';
+
     for (const line of lines) {
       const trimmed = line.trim();
       if (!trimmed) continue;
@@ -277,7 +286,7 @@ export class LibrespotManager extends EventEmitter {
 
     return new Promise((resolve) => {
       const proc = this.childProcess;
-      if (!proc || proc.killed) {
+      if (!proc || proc.killed || proc.exitCode !== null) {
         this.cleanup();
         resolve();
         return;
@@ -286,7 +295,7 @@ export class LibrespotManager extends EventEmitter {
       console.log(`[LibrespotManager] Gracefully shutting down PID ${proc.pid}...`);
 
       const forceKillTimer = setTimeout(() => {
-        if (proc && !proc.killed) {
+        if (proc && !proc.killed && proc.exitCode === null) {
           console.warn(`[LibrespotManager] Force killing PID ${proc.pid} with SIGKILL`);
           try {
             proc.kill('SIGKILL');
@@ -295,6 +304,7 @@ export class LibrespotManager extends EventEmitter {
           }
         }
       }, 2000);
+      forceKillTimer.unref?.();
 
       proc.once('close', () => {
         clearTimeout(forceKillTimer);
@@ -322,6 +332,10 @@ export class LibrespotManager extends EventEmitter {
    * Internal cleanup of streams and references.
    */
   private cleanup(): void {
+    this.childProcess?.stdout?.removeAllListeners();
+    this.childProcess?.stderr?.removeAllListeners();
+    this.childProcess?.removeAllListeners();
+
     if (this.pcmStream && !this.pcmStream.destroyed) {
       this.pcmStream.destroy();
     }
@@ -330,5 +344,6 @@ export class LibrespotManager extends EventEmitter {
     this.pid = null;
     this.startedAt = null;
     this.currentTrack = null;
+    this.stderrBuffer = '';
   }
 }

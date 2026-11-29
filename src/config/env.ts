@@ -24,6 +24,7 @@ const envSchema = z.object({
     .transform((val) => (val ? val.toLowerCase() === 'true' : true)),
 
   AUTO_DISCONNECT_EMPTY_TIMEOUT: z.coerce.number().int().min(0).default(60),
+  IDLE_DISCONNECT_TIMEOUT: z.coerce.number().int().min(0).default(300),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
 });
 
@@ -53,7 +54,16 @@ try {
     SPOTIFY_USERNAME: process.env.SPOTIFY_USERNAME,
     SPOTIFY_PASSWORD: process.env.SPOTIFY_PASSWORD,
     ENABLE_DISCOVERY: process.env.ENABLE_DISCOVERY !== 'false',
-    AUTO_DISCONNECT_EMPTY_TIMEOUT: Number(process.env.AUTO_DISCONNECT_EMPTY_TIMEOUT) || 60,
+    AUTO_DISCONNECT_EMPTY_TIMEOUT:
+      process.env.AUTO_DISCONNECT_EMPTY_TIMEOUT !== undefined &&
+      Number.isFinite(Number(process.env.AUTO_DISCONNECT_EMPTY_TIMEOUT))
+        ? Math.max(0, Math.trunc(Number(process.env.AUTO_DISCONNECT_EMPTY_TIMEOUT)))
+        : 60,
+    IDLE_DISCONNECT_TIMEOUT:
+      process.env.IDLE_DISCONNECT_TIMEOUT !== undefined &&
+      Number.isFinite(Number(process.env.IDLE_DISCONNECT_TIMEOUT))
+        ? Math.max(0, Math.trunc(Number(process.env.IDLE_DISCONNECT_TIMEOUT)))
+        : 300,
     LOG_LEVEL: (process.env.LOG_LEVEL as 'debug' | 'info' | 'warn' | 'error') || 'info',
   };
 }

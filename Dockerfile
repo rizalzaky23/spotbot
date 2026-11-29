@@ -43,6 +43,7 @@ RUN mkdir -p /app/cache && chown -R node:node /app
 USER node
 
 ENV NODE_ENV=production
+ENV FFMPEG_PATH=/usr/bin/ffmpeg
 ENV LIBRESPOT_PATH=/usr/bin/librespot
 ENV LIBRESPOT_CACHE_DIR=/app/cache
 
