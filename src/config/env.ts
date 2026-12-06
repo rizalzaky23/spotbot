@@ -23,7 +23,7 @@ const envSchema = z.object({
     .optional()
     .transform((val) => (val ? val.toLowerCase() === 'true' : true)),
 
-  AUTO_DISCONNECT_EMPTY_TIMEOUT: z.coerce.number().int().min(0).default(60),
+  AUTO_DISCONNECT_EMPTY_TIMEOUT: z.coerce.number().int().min(0).default(120),
   IDLE_DISCONNECT_TIMEOUT: z.coerce.number().int().min(0).default(300),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
 });
@@ -58,7 +58,7 @@ try {
       process.env.AUTO_DISCONNECT_EMPTY_TIMEOUT !== undefined &&
       Number.isFinite(Number(process.env.AUTO_DISCONNECT_EMPTY_TIMEOUT))
         ? Math.max(0, Math.trunc(Number(process.env.AUTO_DISCONNECT_EMPTY_TIMEOUT)))
-        : 60,
+        : 120,
     IDLE_DISCONNECT_TIMEOUT:
       process.env.IDLE_DISCONNECT_TIMEOUT !== undefined &&
       Number.isFinite(Number(process.env.IDLE_DISCONNECT_TIMEOUT))
